@@ -10,11 +10,11 @@ This prototype connects seven Mininet hosts through five Open vSwitch switches. 
 | `slice2` | h2 ↔ s2 ↔ s3 ↔ s4 ↔ h6 |
 | `slice3` | h3 ↔ s2 ↔ s3 ↔ h4 |
 
-Slices 2 and 3 share the 5 Mbps link between s2 and s3. Mininet sets the total link capacity. Both slices compete for that capacity. Host h5 belongs to no slice.
+Slices 2 and 3 share the 5 Mbps link between s2 and s3. Their configured caps are 60% (3 Mbps) for slice2 and 40% (2 Mbps) for slice3. Slice1 has its own 10 Mbps path and no competing slice. Host h5 belongs to no slice.
 
 ## Run the demo
 
-Use a Linux host or VM with Mininet available to the system Python 3, a running Open vSwitch service with OpenFlow 1.3 support, Linux traffic control (`tc`), `ping`, and `curl`. The controller needs a Python environment with `ryu-manager` on its path. The repository does not pin package versions. Run the controller and topology in the same VM or host network namespace because the switches connect to loopback.
+Use a Linux host or VM with Mininet available to the system Python 3, a running Open vSwitch service with OpenFlow 1.3 and Linux HTB QoS support, Linux traffic control (`tc`), `ping`, `iperf`, and `curl`. The controller needs a Python environment with `ryu-manager` on its path. The repository does not pin package versions. Run the controller and topology in the same VM or host network namespace because the switches connect to loopback.
 
 1. From the repository root in the first terminal, start Ryu. Adding `sdn` to the Python import path lets the controller load its local `slice.py` module.
 
@@ -58,13 +58,38 @@ Use a Linux host or VM with Mininet available to the system Python 3, a running 
 
 5. Enter `exit` at the Mininet prompt to stop the topology, then press Ctrl-C in the controller terminal.
 
+## Bandwidth shares
+
+When Mininet starts, the topology configures HTB queues on the two egress ports of the shared link: `s2-eth2` toward s3 and `s3-eth1` toward s2. The parent rate matches the 5 Mbps `TCLink` capacity. Ryu selects queue 2 for slice2 and queue 3 for slice3 before outputting packets on those ports. The queue minimum and maximum rates are both set to the configured cap, so unused capacity stays unused instead of being borrowed by the other slice.
+
+| Slice | Share of bottleneck link | Cap |
+| --- | ---: | ---: |
+| `slice1` | 100% of its separate 10 Mbps path | 10 Mbps (`TCLink`) |
+| `slice2` | 60% of the shared 5 Mbps link | 3 Mbps |
+| `slice3` | 40% of the shared 5 Mbps link | 2 Mbps |
+
+To check the configured actions and queue counters, use:
+
+```text
+mininet> sh ovs-ofctl -O OpenFlow13 dump-flows s2
+mininet> sh ovs-ofctl -O OpenFlow13 dump-flows s3
+mininet> sh ovs-ofctl -O OpenFlow13 queue-stats s2
+mininet> sh ovs-ofctl -O OpenFlow13 queue-stats s3
+```
+
+For a concurrent throughput check, start one server for each destination, then start both clients:
+
+```text
+mininet> h6 iperf -s -p 5001 &
+mininet> h4 iperf -s -p 5002 &
+mininet> h2 iperf -c 10.0.0.6 -p 5001 -t 30 &
+mininet> h3 iperf -c 10.0.0.4 -p 5002 -t 30 &
+```
+
+With both flows offering more than their caps, expect results near 3 Mbps for h2↔h6 and 2 Mbps for h3↔h4, subject to protocol overhead and the runtime environment. These are expected test outcomes; record actual measurements during the demo.
+
 ## What the toggle controls
 
-The PUT endpoint changes the controller's in-memory flag. When a switch asks how to handle a packet, Ryu checks the flag before installing a rule for its input port and source/destination MAC addresses. Disabling a slice leaves previously installed rules on the switches, so a host pair that has already exchanged traffic can continue communicating. Restart the topology and controller to repeat the fresh-state demo.
+The PUT endpoint changes the controller's in-memory flag. When a switch asks how to handle a packet, Ryu checks the flag before installing a rule for its input port and source/destination MAC addresses. Disabling a slice also removes its installed forwarding rules by cookie, so traffic on that slice stops while other slices keep working. Reactivating it lets Ryu install the rules again when packets arrive.
 
-## Remaining Module 2 work
-
-- Remove a slice's installed forwarding rules when it is deactivated so traffic stops immediately for that host pair and other active slices keep forwarding.
-- Add a bandwidth percentage to each slice definition and apply it on the shared link. Run traffic on slices 2 and 3 at the same time to demonstrate their configured shares.
-
-The implemented topology and controller are in [sdn/network_topology.py](sdn/network_topology.py) and [sdn/controller.py](sdn/controller.py).
+The topology and controller are in [sdn/network_topology.py](sdn/network_topology.py) and [sdn/controller.py](sdn/controller.py).

@@ -5,6 +5,30 @@ from mininet.net import Mininet
 from mininet.node import OVSKernelSwitch, RemoteController
 from mininet.cli import CLI
 from mininet.link import TCLink
+import subprocess
+
+from slice import SHARED_LINK_CAPACITY_MBPS, SLICE_BANDWIDTH_PERCENTAGES
+
+
+def configure_shared_link_queues(port):
+    parent_rate = SHARED_LINK_CAPACITY_MBPS * 1_000_000
+    slice2_rate = parent_rate * SLICE_BANDWIDTH_PERCENTAGES["slice2"] // 100
+    slice3_rate = parent_rate * SLICE_BANDWIDTH_PERCENTAGES["slice3"] // 100
+    subprocess.run(
+        [
+            "ovs-vsctl", "set", "port", port, "qos=@qos", "--",
+            "--id=@qos", "create", "QoS", "type=linux-htb",
+            "other-config:max-rate={}".format(parent_rate),
+            "queues:2=@slice2", "queues:3=@slice3", "--",
+            "--id=@slice2", "create", "Queue",
+            "other-config:min-rate={}".format(slice2_rate),
+            "other-config:max-rate={}".format(slice2_rate), "--",
+            "--id=@slice3", "create", "Queue",
+            "other-config:min-rate={}".format(slice3_rate),
+            "other-config:max-rate={}".format(slice3_rate),
+        ],
+        check=True,
+    )
 
 
 class NetworkSlicingTopo(Topo):
@@ -78,5 +102,10 @@ if __name__ == "__main__":
     net.addController(controller)
     net.build()
     net.start()
-    CLI(net)
-    net.stop()
+    try:
+        # Traffic leaves s2 on port 2 and returns through s3 on port 1.
+        configure_shared_link_queues("s2-eth2")
+        configure_shared_link_queues("s3-eth1")
+        CLI(net)
+    finally:
+        net.stop()

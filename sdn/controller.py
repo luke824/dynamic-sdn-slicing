@@ -20,7 +20,7 @@ from ryu.app.wsgi import Response
 from ryu.app.wsgi import route
 from ryu.app.wsgi import WSGIApplication
 from ryu.lib import dpid as dpid_lib
-from slice import Slice
+from slice import SLICE_BANDWIDTH_PERCENTAGES, SLICE_QUEUE_IDS, Slice
 
 simple_switch_instance_name = 'simple_switch_api_app'
 
@@ -55,7 +55,8 @@ class TrafficSlicing(app_manager.RyuApp):
             {   1: {4: 3, 3: 4},
                 5: {1: 3, 3: 1}},
             {"00:00:00:00:00:01", "00:00:00:00:00:07"},
-            True
+            True,
+            SLICE_BANDWIDTH_PERCENTAGES["slice1"],
         )
 
         slice2 = Slice(
@@ -64,7 +65,8 @@ class TrafficSlicing(app_manager.RyuApp):
                 3: {1: 2, 2: 1},
                 4: {2: 4, 4: 2}},
             {"00:00:00:00:00:02", "00:00:00:00:00:06"},
-            True
+            True,
+            SLICE_BANDWIDTH_PERCENTAGES["slice2"],
         )
 
         slice3 = Slice(
@@ -72,7 +74,8 @@ class TrafficSlicing(app_manager.RyuApp):
             {   2: {4: 2, 2: 4},
                 3: {1: 4, 4: 1}},
             {"00:00:00:00:00:03", "00:00:00:00:00:04"},
-            True
+            True,
+            SLICE_BANDWIDTH_PERCENTAGES["slice3"],
         )
         
         self.slices = {
@@ -191,7 +194,16 @@ class TrafficSlicing(app_manager.RyuApp):
             if src in sl.macs and dst in sl.macs:
                 #basic topology slicing
                 out_port = sl.ports[dpid][in_port]# which port should the packtet go out
-                actions = [datapath.ofproto_parser.OFPActionOutput(out_port)]# send the package
+                actions = []
+                if (dpid, out_port) in {(2, 2), (3, 1)}:
+                    actions.append(
+                        datapath.ofproto_parser.OFPActionSetQueue(
+                            SLICE_QUEUE_IDS[sl.name]
+                        )
+                    )
+                actions.append(
+                    datapath.ofproto_parser.OFPActionOutput(out_port)
+                )
                 match = datapath.ofproto_parser.OFPMatch(#switch rule
                     in_port=in_port,
                     eth_src=src,

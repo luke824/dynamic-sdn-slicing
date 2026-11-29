@@ -2,7 +2,11 @@ import json
 
 from ryu.base import app_manager
 from ryu.controller import ofp_event
-from ryu.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER
+from ryu.controller.handler import (
+    CONFIG_DISPATCHER,
+    DEAD_DISPATCHER,
+    MAIN_DISPATCHER,
+)
 from ryu.controller.handler import set_ev_cls
 from ryu.ofproto import ofproto_v1_3
 from ryu.lib.packet import packet
@@ -77,6 +81,15 @@ class TrafficSlicing(app_manager.RyuApp):
             "slice3": slice3
         }
 
+        # Cookies let a slice's forwarding rules be removed without touching
+        # the table-miss rule or rules belonging to other slices.
+        self.slice_cookies = {
+            "slice1": 1,
+            "slice2": 2,
+            "slice3": 3,
+        }
+        self.datapaths = {}
+
     @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
     def switch_features_handler(self, ev):
         datapath = ev.msg.datapath
@@ -90,16 +103,46 @@ class TrafficSlicing(app_manager.RyuApp):
         ]
         self.add_flow(datapath, 0, match, actions)
 
-    def add_flow(self, datapath, priority, match, actions):
+    def add_flow(self, datapath, priority, match, actions, cookie=0):
         ofproto = datapath.ofproto
         parser = datapath.ofproto_parser
 
         # construct flow_mod message and send it.
         inst = [parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, actions)]
         mod = parser.OFPFlowMod(
-            datapath=datapath, priority=priority, match=match, instructions=inst
+            datapath=datapath,
+            cookie=cookie,
+            priority=priority,
+            match=match,
+            instructions=inst,
         )
         datapath.send_msg(mod)
+
+    def delete_slice_flows(self, slice_name):
+        """Delete only the installed forwarding rules owned by this slice."""
+        cookie = self.slice_cookies[slice_name]
+        for datapath in self.datapaths.values():
+            ofproto = datapath.ofproto
+            parser = datapath.ofproto_parser
+            mod = parser.OFPFlowMod(
+                datapath=datapath,
+                cookie=cookie,
+                cookie_mask=0xFFFFFFFFFFFFFFFF,
+                table_id=ofproto.OFPTT_ALL,
+                command=ofproto.OFPFC_DELETE,
+                out_port=ofproto.OFPP_ANY,
+                out_group=ofproto.OFPG_ANY,
+                match=parser.OFPMatch(),
+            )
+            datapath.send_msg(mod)
+
+    @set_ev_cls(ofp_event.EventOFPStateChange, [MAIN_DISPATCHER, DEAD_DISPATCHER])
+    def datapath_state_change_handler(self, ev):
+        datapath = ev.datapath
+        if ev.state == MAIN_DISPATCHER:
+            self.datapaths[datapath.id] = datapath
+        elif ev.state == DEAD_DISPATCHER:
+            self.datapaths.pop(datapath.id, None)
 
     def _send_package(self, msg, datapath, in_port, actions):
         data = None
@@ -155,7 +198,10 @@ class TrafficSlicing(app_manager.RyuApp):
                     eth_dst=dst #Distinguish flows using the same links and hosts
                 )
 
-                self.add_flow(datapath, 1, match, actions)
+                self.add_flow(
+                    datapath, 1, match, actions,
+                    cookie=self.slice_cookies[sl.name],
+                )
                 self._send_package(msg, datapath, in_port, actions)
 
 
@@ -188,6 +234,8 @@ class Controller(ControllerBase):
         try:
             sl = simple_switch.slices[sliceName]
             sl.active = active
+            if not active:
+                simple_switch.delete_slice_flows(sliceName)
             body = json.dumps({"name": sliceName, "active": sl.active})
             return Response(content_type='application/json', body=body)
         except Exception as e:
